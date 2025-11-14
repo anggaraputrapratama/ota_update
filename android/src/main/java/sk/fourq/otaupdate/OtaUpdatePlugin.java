@@ -13,30 +13,31 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
 import android.util.Log;
+
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
+
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.embedding.engine.plugins.activity.ActivityAware;
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding;
 import io.flutter.plugin.common.BinaryMessenger;
 import io.flutter.plugin.common.EventChannel;
-import io.flutter.plugin.common.PluginRegistry;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
-import io.flutter.plugin.common.MethodChannel.MethodCallHandler;
-import io.flutter.plugin.common.MethodChannel.Result;
-import okhttp3.internal.http2.StreamResetException;
+import io.flutter.plugin.common.PluginRegistry;
+
 import okhttp3.Call;
 import okhttp3.Callback;
 import okhttp3.Interceptor;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
+
 import okio.BufferedSink;
 import okio.Okio;
+
 import org.jetbrains.annotations.NotNull;
-import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -46,12 +47,12 @@ import java.util.Iterator;
 import java.util.Map;
 
 /**
- * OtaUpdatePlugin
+ * OtaUpdatePlugin - SAFE & ROBUST VERSION
  */
 @TargetApi(Build.VERSION_CODES.M)
-public class OtaUpdatePlugin implements FlutterPlugin, ActivityAware, EventChannel.StreamHandler, MethodCallHandler, PluginRegistry.RequestPermissionsResultListener, ProgressListener {
+public class OtaUpdatePlugin implements FlutterPlugin, ActivityAware, EventChannel.StreamHandler,
+        MethodChannel.MethodCallHandler, PluginRegistry.RequestPermissionsResultListener, ProgressListener {
 
-    //CONSTANTS
     private static final String BYTES_DOWNLOADED = "BYTES_DOWNLOADED";
     private static final String BYTES_TOTAL = "BYTES_TOTAL";
     private static final String ERROR = "ERROR";
@@ -65,27 +66,24 @@ public class OtaUpdatePlugin implements FlutterPlugin, ActivityAware, EventChann
     private static final String STREAM_CHANNEL = "sk.fourq.ota_update/stream";
     private static final String METHOD_CHANNEL = "sk.fourq.ota_update/method";
 
-    //BASIC PLUGIN STATE
     private Context context;
     private Activity activity;
     private EventChannel.EventSink progressSink;
     private Handler handler;
     private String androidProviderAuthority;
-    private BinaryMessenger messanger;
+    private BinaryMessenger messenger;
     private OkHttpClient client;
 
-    //DOWNLOAD SPECIFIC PLUGIN STATE. PLUGIN SUPPORT ONLY ONE DOWNLOAD AT A TIME
     private Call currentCall;
     private String downloadUrl;
     private JSONObject headers;
     private String filename;
     private String checksum;
 
-    //FLUTTER EMBEDDING V2 - PLUGIN BINDING
     @Override
     public void onAttachedToEngine(FlutterPluginBinding binding) {
-        Log.d(TAG, "onAttachedToEngine");
         initialize(binding.getApplicationContext(), binding.getBinaryMessenger());
+        Log.d(TAG, "onAttachedToEngine");
     }
 
     @Override
@@ -93,12 +91,11 @@ public class OtaUpdatePlugin implements FlutterPlugin, ActivityAware, EventChann
         Log.d(TAG, "onDetachedFromEngine");
     }
 
-    //FLUTTER EMBEDDING V2 - ACTIVITY BINDING. PLUGIN USES ACTIVITY FOR PERMISSION REQUESTS
     @Override
-    public void onAttachedToActivity(ActivityPluginBinding activityPluginBinding) {
+    public void onAttachedToActivity(ActivityPluginBinding binding) {
+        activity = binding.getActivity();
+        binding.addRequestPermissionsResultListener(this);
         Log.d(TAG, "onAttachedToActivity");
-        activityPluginBinding.addRequestPermissionsResultListener(this);
-        activity = activityPluginBinding.getActivity();
     }
 
     @Override
@@ -107,26 +104,26 @@ public class OtaUpdatePlugin implements FlutterPlugin, ActivityAware, EventChann
     }
 
     @Override
-    public void onReattachedToActivityForConfigChanges(ActivityPluginBinding activityPluginBinding) {
+    public void onReattachedToActivityForConfigChanges(ActivityPluginBinding binding) {
         Log.d(TAG, "onReattachedToActivityForConfigChanges");
     }
 
     @Override
     public void onDetachedFromActivity() {
         Log.d(TAG, "onDetachedFromActivity");
+        activity = null;
     }
 
-    //METHOD LISTENER
     @Override
-    public void onMethodCall(MethodCall call, Result result) {
-        Log.d(TAG, "onMethodCall "+call.method);
+    public void onMethodCall(MethodCall call, MethodChannel.Result result) {
+        Log.d(TAG, "onMethodCall " + call.method);
         if (call.method.equals("getAbi")) {
-            result.success(Build.SUPPORTED_ABIS[0]);
+            result.success(Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "");
         } else if (call.method.equals("cancel")) {
             if (currentCall != null) {
                 currentCall.cancel();
                 currentCall = null;
-                reportError(OtaStatus.CANCELED, "Call was canceled using cancel()", null);
+                reportError(OtaStatus.CANCELED, "Call canceled", null);
             }
             result.success(null);
         } else {
@@ -134,68 +131,97 @@ public class OtaUpdatePlugin implements FlutterPlugin, ActivityAware, EventChann
         }
     }
 
-    //STREAM LISTENER
     @Override
     public void onListen(Object arguments, EventChannel.EventSink events) {
-        if (progressSink != null) {
-            progressSink.error("" + OtaStatus.ALREADY_RUNNING_ERROR.ordinal(), "Method call was cancelled. One method call is already running!", null);
-        }
-        Log.d(TAG, "STREAM OPENED");
+        Log.d(TAG, "STREAM OPENED - onListen called");
         progressSink = events;
-        //READ ARGUMENTS FROM CALL
-        Map argumentsMap = ((Map) arguments);
-        downloadUrl = argumentsMap.get(ARG_URL).toString();
-        try {
-            String headersJson = argumentsMap.get(ARG_HEADERS).toString();
+
+        // Defensive checks: arguments may be null or not a Map
+        if (!(arguments instanceof Map)) {
+            Log.e(TAG, "onListen: arguments is not a Map or is null");
+            reportError(OtaStatus.INTERNAL_ERROR, "Invalid arguments for OTA (expected Map)", null);
+            return;
+        }
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> args = (Map<String, Object>) arguments;
+
+        // URL - mandatory
+        Object urlObj = args.get(ARG_URL);
+        if (urlObj == null) {
+            Log.e(TAG, "onListen: missing 'url' argument");
+            reportError(OtaStatus.INTERNAL_ERROR, "Missing 'url' argument", null);
+            return;
+        }
+        downloadUrl = urlObj.toString().trim();
+        if (downloadUrl.isEmpty()) {
+            Log.e(TAG, "onListen: 'url' argument is empty after trim");
+            reportError(OtaStatus.INTERNAL_ERROR, "Empty 'url' argument", null);
+            return;
+        }
+        Log.d(TAG, "Download URL: " + downloadUrl);
+
+        // Headers (optional) - expected to be a JSON string
+        headers = null;
+        Object headersObj = args.get(ARG_HEADERS);
+        if (headersObj != null) {
+            String headersJson = headersObj.toString();
             if (!headersJson.isEmpty()) {
-                headers = new JSONObject(headersJson);
+                try {
+                    headers = new JSONObject(headersJson);
+                } catch (Exception e) {
+                    Log.w(TAG, "onListen: headers JSON parse failed, ignoring headers. " + e.getMessage());
+                    headers = null;
+                }
             }
-        } catch (JSONException e) {
-            Log.e(TAG, "ERROR: " + e.getMessage(), e);
-        }
-        if (argumentsMap.containsKey(ARG_FILENAME) && argumentsMap.get(ARG_FILENAME) != null) {
-            filename = argumentsMap.get(ARG_FILENAME).toString();
-        } else {
-            filename = DEFAULT_APK_NAME;
-        }
-        if (argumentsMap.containsKey(ARG_CHECKSUM) && argumentsMap.get(ARG_CHECKSUM) != null) {
-            checksum = argumentsMap.get(ARG_CHECKSUM).toString();
-        }
-        // user-provided provider authority
-        Object authority = ((Map) arguments).get(ARG_ANDROID_PROVIDER_AUTHORITY);
-        if (authority != null) {
-            androidProviderAuthority = authority.toString();
-        } else {
-            androidProviderAuthority = context.getPackageName() + "." + "ota_update_provider";
         }
 
-        int SKIP_WRITE_EXTERNAL_STORAGE_SDK_INT = 33;
+        // Filename (optional)
+        Object fileObj = args.get(ARG_FILENAME);
+        filename = (fileObj != null && fileObj.toString().trim().length() > 0)
+                ? fileObj.toString().trim()
+                : DEFAULT_APK_NAME;
 
-        // WRITE_EXTERNAL_STORAGE permission always returns false on sdk 33
-        boolean skipWriteExternalStorage = android.os.Build.VERSION.SDK_INT >= SKIP_WRITE_EXTERNAL_STORAGE_SDK_INT;
+        // Checksum (optional)
+        Object checksumObj = args.get(ARG_CHECKSUM);
+        checksum = (checksumObj != null) ? checksumObj.toString().trim() : null;
 
-        if (skipWriteExternalStorage || PackageManager.PERMISSION_GRANTED == ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE)) {
+        // Android provider authority (optional)
+        Object authority = args.get(ARG_ANDROID_PROVIDER_AUTHORITY);
+        androidProviderAuthority = (authority != null && authority.toString().trim().length() > 0)
+                ? authority.toString().trim()
+                : context.getPackageName() + ".ota_update_provider";
+
+        Log.d(TAG, "Using authority: " + androidProviderAuthority);
+        Log.d(TAG, "Filename: " + filename + ", checksum: " + (checksum == null ? "null" : "[REDACTED]"));
+
+        boolean skipPerm = Build.VERSION.SDK_INT >= 33;
+
+        if (skipPerm || ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED) {
             executeDownload();
         } else {
-            String[] permissions = {
-                    Manifest.permission.WRITE_EXTERNAL_STORAGE
-            };
-            ActivityCompat.requestPermissions(activity, permissions, 0);
+            if (activity == null) {
+                reportError(OtaStatus.PERMISSION_NOT_GRANTED_ERROR, "Activity is null - cannot request permission", null);
+                return;
+            }
+            ActivityCompat.requestPermissions(activity,
+                    new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 0);
         }
     }
 
     @Override
     public void onCancel(Object o) {
-        Log.d(TAG, "STREAM CLOSED");
+        Log.d(TAG, "STREAM CLOSED - onCancel called");
         progressSink = null;
     }
 
     @Override
-    public boolean onRequestPermissionsResult(int requestCode, String[] strings, int[] grantResults) {
+    public boolean onRequestPermissionsResult(int requestCode, String[] strings, int[] results) {
         Log.d(TAG, "REQUEST PERMISSIONS RESULT RECEIVED");
-        if (requestCode == 0 && grantResults.length > 0) {
-            for (int grantResult : grantResults) {
-                if (grantResult != PackageManager.PERMISSION_GRANTED) {
+        if (requestCode == 0 && results != null && results.length > 0) {
+            for (int r : results) {
+                if (r != PackageManager.PERMISSION_GRANTED) {
                     reportError(OtaStatus.PERMISSION_NOT_GRANTED_ERROR, "Permission not granted", null);
                     return false;
                 }
@@ -208,47 +234,43 @@ public class OtaUpdatePlugin implements FlutterPlugin, ActivityAware, EventChann
         }
     }
 
-    /**
-     * Execute download and start installation. This method is called either from onListen method
-     * or from onRequestPermissionsResult if user had to grant permissions.
-     */
     private void executeDownload() {
         try {
             if (currentCall != null) {
-                reportError(OtaStatus.ALREADY_RUNNING_ERROR, "Another download (call) is already running", null);
+                reportError(OtaStatus.ALREADY_RUNNING_ERROR, "Already running", null);
                 return;
             }
 
             String dataDir = context.getApplicationInfo().dataDir + "/files/ota_update";
-            //PREPARE URLS
-            final String destination = dataDir + "/" + filename;
-            final Uri fileUri = Uri.parse("file://" + destination);
+            final String path = dataDir + "/" + filename;
+            final Uri fileUri = Uri.parse("file://" + path);
 
-            //DELETE APK FILE IF IT ALREADY EXISTS
-            final File file = new File(destination);
+            File file = new File(path);
             if (file.exists()) {
                 if (!file.delete()) {
-                    Log.e(TAG, "WARNING: unable to delete old apk file before starting OTA");
+                    Log.w(TAG, "Warning: unable to delete old apk file before starting OTA");
                 }
-            } else if (!file.getParentFile().exists()) {
-                if (!file.getParentFile().mkdirs()) {
-                    reportError(OtaStatus.INTERNAL_ERROR, "unable to create ota_update folder in internal storage", null);
+            } else {
+                if (!file.getParentFile().exists()) {
+                    if (!file.getParentFile().mkdirs()) {
+                        reportError(OtaStatus.INTERNAL_ERROR, "Unable to create ota_update folder in internal storage", null);
+                        return;
+                    }
                 }
             }
 
-            Log.d(TAG, "DOWNLOAD STARTING");
-            Request.Builder request = new Request.Builder()
-                    .url(downloadUrl);
+            Log.d(TAG, "DOWNLOAD STARTING to: " + path);
+            Request.Builder req = new Request.Builder().url(downloadUrl);
             if (headers != null) {
-                Iterator<String> jsonKeys = headers.keys();
-                while (jsonKeys.hasNext()) {
-                    String headerName = jsonKeys.next();
-                    String headerValue = headers.getString(headerName);
-                    request.addHeader(headerName, headerValue);
+                Iterator<String> keys = headers.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    String v = headers.optString(k, null);
+                    if (v != null) req.addHeader(k, v);
                 }
             }
 
-            currentCall = client.newCall(request.build());
+            currentCall = client.newCall(req.build());
             currentCall.enqueue(new Callback() {
                 @Override
                 public void onFailure(@NotNull Call call, @NotNull IOException e) {
@@ -257,203 +279,147 @@ public class OtaUpdatePlugin implements FlutterPlugin, ActivityAware, EventChann
                 }
 
                 @Override
-                public void onResponse(@NotNull Call call, @NotNull Response response) throws IOException {
-                    if (!response.isSuccessful()) {
-                        reportError(OtaStatus.DOWNLOAD_ERROR, "Http request finished with status " + response.code(), null);
+                public void onResponse(@NotNull Call call, @NotNull Response resp) throws IOException {
+                    if (!resp.isSuccessful()) {
+                        reportError(OtaStatus.DOWNLOAD_ERROR, "HTTP " + resp.code(), null);
+                        currentCall = null;
+                        return;
                     }
                     try {
                         BufferedSink sink = Okio.buffer(Okio.sink(file));
-                        sink.writeAll(response.body().source());
+                        sink.writeAll(resp.body().source());
                         sink.close();
-                    } catch (StreamResetException ex) {
-                        // Thrown when the call was canceled using 'cancel()'
-                        currentCall = null;
-                        return;
-                    } catch (RuntimeException ex) {
+                    } catch (Exception ex) {
                         reportError(OtaStatus.DOWNLOAD_ERROR, ex.getMessage(), ex);
                         currentCall = null;
                         return;
                     }
-                    onDownloadComplete(destination, fileUri);
+                    onDownloadComplete(path, fileUri);
                     currentCall = null;
                 }
             });
+
         } catch (Exception e) {
             reportError(OtaStatus.INTERNAL_ERROR, e.getMessage(), e);
             currentCall = null;
         }
     }
 
-    /**
-     * Download has been completed
-     *
-     * 1. Check if file exists
-     * 2. If checksum was provided, compute downloaded file checksum and compare with provided value
-     * 3. If checks above pass, trigger installation
-     *
-     * @param destination Destination path
-     * @param fileUri     Uri to file
-     */
-    private void onDownloadComplete(final String destination, final Uri fileUri) {
-        //DOWNLOAD IS COMPLETE, UNREGISTER RECEIVER AND CLOSE PROGRESS SINK
-        final File downloadedFile = new File(destination);
-        if (!downloadedFile.exists()) {
-            reportError(OtaStatus.DOWNLOAD_ERROR, "File was not downloaded", null);
+    private void onDownloadComplete(String path, Uri uri) {
+        File file = new File(path);
+        if (!file.exists()) {
+            reportError(OtaStatus.DOWNLOAD_ERROR, "File missing", null);
             return;
         }
 
         if (checksum != null) {
-            //IF user provided checksum verify file integrity
             try {
-                if (!Sha256ChecksumValidator.validateChecksum(checksum, downloadedFile)) {
-                    //SEND CHECKSUM ERROR EVENT
-                    reportError(OtaStatus.CHECKSUM_ERROR, "Checksum verification failed", null);
+                if (!Sha256ChecksumValidator.validateChecksum(checksum, file)) {
+                    reportError(OtaStatus.CHECKSUM_ERROR, "Checksum mismatch", null);
                     return;
                 }
-            } catch (RuntimeException ex) {
-                //SEND CHECKSUM ERROR EVENT
+            } catch (Exception ex) {
                 reportError(OtaStatus.CHECKSUM_ERROR, ex.getMessage(), ex);
                 return;
             }
         }
-        //TRIGGER APK INSTALLATION
-        handler.post(new Runnable() {
-                         @Override
-                         public void run() {
-                             executeInstallation(fileUri, downloadedFile);
-                         }
-                     }
 
-        );
+        handler.post(() -> executeInstallation(uri, file));
     }
 
-    /**
-     * Execute installation
-     *
-     * For android API level >= 24 start intent for ACTION_INSTALL_PACKAGE (native installer)
-     * For android API level < 24 start intent ACTION_VIEW (open file, android should prompt for installation)
-     *
-     * @param fileUri        Uri for file path
-     * @param downloadedFile Downloaded file
-     */
-    private void executeInstallation(Uri fileUri, File downloadedFile) {
-        Intent intent;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            //AUTHORITY NEEDS TO BE THE SAME ALSO IN MANIFEST
-            Uri apkUri = FileProvider.getUriForFile(context, androidProviderAuthority, downloadedFile);
-            intent = new Intent(Intent.ACTION_INSTALL_PACKAGE);
-            intent.setData(apkUri);
-            intent.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        } else {
-            intent = new Intent(Intent.ACTION_VIEW);
-            intent.setDataAndType(fileUri, "application/vnd.android.package-archive");
-            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        }
-        //SEND INSTALLING EVENT
-        if (progressSink != null) {
-            //NOTE: We have to start intent before sending event to stream
-            //if application tries to programatically terminate app it may produce race condition
-            //and application may end before intent is dispatched
-            context.startActivity(intent);
-            progressSink.success(Arrays.asList("" + OtaStatus.INSTALLING.ordinal(), ""));
-            progressSink.endOfStream();
-            progressSink = null;
-        }
-    }
+    private void executeInstallation(Uri fileUri, File file) {
+        try {
+            Intent intent;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                Uri apkUri = FileProvider.getUriForFile(context, androidProviderAuthority, file);
+                intent = new Intent(Intent.ACTION_INSTALL_PACKAGE);
+                intent.setData(apkUri);
+                intent.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            } else {
+                intent = new Intent(Intent.ACTION_VIEW);
+                intent.setDataAndType(fileUri, "application/vnd.android.package-archive");
+                intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
 
-    /**
-     * Report error to the dart code
-     *
-     * @param otaStatus Status to report
-     * @param s         Error message to report
-     */
-    private void reportError(final OtaStatus otaStatus, final String s, final Exception e) {
-        if (Looper.getMainLooper().isCurrentThread()) {
-            Log.e(TAG, "ERROR: " + s, e);
             if (progressSink != null) {
-                progressSink.error("" + otaStatus.ordinal(), s, null);
+                context.startActivity(intent);
+                progressSink.success(Arrays.asList("" + OtaStatus.INSTALLING.ordinal(), ""));
+                progressSink.endOfStream();
+                progressSink = null;
+            }
+        } catch (Exception e) {
+            reportError(OtaStatus.INTERNAL_ERROR, e.getMessage(), e);
+        }
+    }
+
+    private void reportError(final OtaStatus status, final String message, final Exception e) {
+        if (Looper.getMainLooper().isCurrentThread()) {
+            Log.e(TAG, "ERROR: " + message, e);
+            if (progressSink != null) {
+                progressSink.error("" + status.ordinal(), message, null);
                 progressSink = null;
             }
         } else {
-            //REPORT ERROR ON UI THREAD
-            handler.post(new Runnable() {
-                @Override
-                public void run() {
-                    reportError(otaStatus, s, e);
-                }
-            });
+            handler.post(() -> reportError(status, message, e));
         }
     }
 
-    /**
-     * Initialization. Shared for embedding v1 and v2
-     *
-     * @param context   ApplicationContext
-     * @param messanger BinaryMessanger for communication with dart
-     */
-    private void initialize(Context context, BinaryMessenger messanger) {
-        this.context = context;
-        handler = new Handler(context.getMainLooper()) {
+    private void initialize(Context ctx, BinaryMessenger messenger) {
+        this.context = ctx;
+        this.messenger = messenger;
+
+        handler = new Handler(ctx.getMainLooper()) {
             @Override
             public void handleMessage(Message msg) {
-                super.handleMessage(msg);
                 if (progressSink != null) {
-                    Bundle data = msg.getData();
-                    if (data.containsKey(ERROR)) {
-                        reportError(OtaStatus.DOWNLOAD_ERROR, data.getString(ERROR), null);
+                    Bundle b = msg.getData();
+                    if (b.containsKey(ERROR)) {
+                        reportError(OtaStatus.DOWNLOAD_ERROR, b.getString(ERROR), null);
                     } else {
-                        long bytesDownloaded = data.getLong(BYTES_DOWNLOADED);
-                        long bytesTotal = data.getLong(BYTES_TOTAL);
-                        progressSink.success(Arrays.asList("" + OtaStatus.DOWNLOADING.ordinal(), "" + ((bytesDownloaded * 100) / bytesTotal)));
+                        long d = b.getLong(BYTES_DOWNLOADED);
+                        long t = b.getLong(BYTES_TOTAL);
+                        progressSink.success(Arrays.asList("" + OtaStatus.DOWNLOADING.ordinal(),
+                                "" + ((d * 100) / t)));
                     }
                 }
             }
         };
-        final EventChannel progressChannel = new EventChannel(messanger, STREAM_CHANNEL);
+
+        final EventChannel progressChannel = new EventChannel(messenger, STREAM_CHANNEL);
         progressChannel.setStreamHandler(this);
 
-        final MethodChannel methodChannel = new MethodChannel(messanger, METHOD_CHANNEL);
+        final MethodChannel methodChannel = new MethodChannel(messenger, METHOD_CHANNEL);
         methodChannel.setMethodCallHandler(this);
 
         client = new OkHttpClient.Builder()
-                .addNetworkInterceptor(new Interceptor() {
-                    @NotNull
-                    @Override
-                    public Response intercept(@NotNull Chain chain) throws IOException {
-                        Response originalResponse = chain.proceed(chain.request());
-                        return originalResponse.newBuilder()
-                                .body(new ProgressResponseBody(originalResponse.body(), OtaUpdatePlugin.this))
-                                .build();
-                    }
-                })
-                .build();
+                .addNetworkInterceptor(chain -> {
+                    Response resp = chain.proceed(chain.request());
+                    return resp.newBuilder()
+                            .body(new ProgressResponseBody(resp.body(), OtaUpdatePlugin.this))
+                            .build();
+                }).build();
     }
 
     @Override
-    public void onDownloadProgress(long bytesRead, long contentLength, boolean done) {
-
+    public void onDownloadProgress(long read, long total, boolean done) {
         if (done) {
             Log.d(TAG, "Download is complete");
         } else {
-            if (contentLength < 1) {
+            if (total < 1) {
                 Log.d(TAG, "Content-length header is missing. Cannot compute progress.");
             } else {
                 if (progressSink != null) {
-                    Message message = new Message();
-                    Bundle data = new Bundle();
-                    data.putLong(BYTES_DOWNLOADED, bytesRead);
-                    data.putLong(BYTES_TOTAL, contentLength);
-                    message.setData(data);
-                    handler.sendMessage(message);
+                    Message m = new Message();
+                    Bundle b = new Bundle();
+                    b.putLong(BYTES_DOWNLOADED, read);
+                    b.putLong(BYTES_TOTAL, total);
+                    m.setData(b);
+                    handler.sendMessage(m);
                 }
             }
         }
     }
 
-    /**
-     * All statuses reported by the plugin
-     */
     private enum OtaStatus {
         DOWNLOADING,
         INSTALLING,
